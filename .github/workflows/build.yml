@@ -43,6 +43,10 @@ on:
         description: "Parallel build jobs (cap memory usage on hosted runners)"
         required: true
         default: "4"
+      SOONG_MEMLIMIT:
+        description: "soong_build Go heap ceiling (GOMEMLIMIT)"
+        required: true
+        default: "10GiB"
 
 jobs:
   build:
@@ -81,21 +85,44 @@ jobs:
 
     - name: Maximize build space
       uses: easimon/maximize-build-space@master
+      with:
+        swap-size-mb: 12288
 
     - name: Setup ccache
       uses: hendrikmuhs/ccache-action@v1.2
       with:
         create-symlink: true
 
-    - name: Setup zram
+    - name: Verify swap
       run: |
-        sudo apt update && sudo apt install zram-tools -y
-        sudo modprobe zram
-        sudo sed -i -E 's/^#?PERCENT=.*/PERCENT=90/' /etc/default/zramswap
-        sudo sed -i -E 's/^#?PRIORITY=.*/PRIORITY=1000/' /etc/default/zramswap
-        sudo systemctl restart zramswap
-        zramctl
+        # zram keeps compressed pages in RAM. Under a 15-20GB soong_build burst
+        # it eats the last free RAM, the kernel OOM-kills the runner agent, and
+        # GitHub reports "lost communication". Real disk swap actually relieves
+        # memory pressure, so prefer it and drop any zram swap.
+        if command -v zramctl >/dev/null 2>&1; then
+          for dev in $(zramctl --output NAME --noheadings 2>/dev/null || true); do
+            sudo swapoff "$dev" 2>/dev/null || true
+          done
+        fi
+        SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+        echo "swap total before build: ${SWAP_MB:-0}MB"
+        if [ "${SWAP_MB:-0}" -lt 8192 ]; then
+          echo "::warning::swap is only ${SWAP_MB:-0}MB; adding a 12GB swapfile"
+          sudo rm -f "$GITHUB_WORKSPACE/.swapfile"
+          sudo fallocate -l 12G "$GITHUB_WORKSPACE/.swapfile" || \
+            sudo dd if=/dev/zero of="$GITHUB_WORKSPACE/.swapfile" bs=1M count=12288 status=none
+          sudo chmod 600 "$GITHUB_WORKSPACE/.swapfile"
+          sudo mkswap "$GITHUB_WORKSPACE/.swapfile"
+          sudo swapon "$GITHUB_WORKSPACE/.swapfile"
+        fi
+        free -h
         swapon --show
+        df -h "$GITHUB_WORKSPACE"
+        SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+        if [ "${SWAP_MB:-0}" -lt 8192 ]; then
+          echo "::error::only ${SWAP_MB:-0}MB swap; soong_build needs more headroom"
+          exit 1
+        fi
 
     - name: Setup environment
       run: |
@@ -132,6 +159,13 @@ jobs:
       working-directory: device/${{ github.event.inputs.DEVICE_PATH }}
 
     - name: Build TWRP
+      env:
+        # Blueprint disables GC in soong_build (debug.SetGCPercent(-1)), so its
+        # analysis heap only grows (~20GiB on a TWRP tree) until the 16GB runner
+        # OOMs. TWRP's build/soong forwards SOONG_GOMEMLIMIT to the subprocess,
+        # letting the Go runtime collect as it nears the ceiling.
+        SOONG_GOMEMLIMIT: ${{ github.event.inputs.SOONG_MEMLIMIT }}
+        MALLOC_ARENA_MAX: "2"
       run: |
         source build/envsetup.sh
         export ALLOW_MISSING_DEPENDENCIES=true
